@@ -422,9 +422,16 @@ func (p coreDNSProvider) createServicesForEndpoint(ctx context.Context, dnsName 
 		if prop, ok := ep.GetProviderSpecificProperty(providerSpecificGroup); ok {
 			group = prop
 		}
+		text := ep.Labels["originalText"]
+		// Don't store TXT data in CNAME service records. CoreDNS cannot
+		// resolve CNAME records that have a coexisting text field in the
+		// same etcd entry (CNAME exclusion rule, RFC 1034 Section 3.6.2).
+		if net.ParseIP(target) == nil {
+			text = ""
+		}
 		service := Service{
 			Host:        target,
-			Text:        ep.Labels["originalText"],
+			Text:        text,
 			Key:         p.etcdKeyFor(prefix + "." + dnsName),
 			TargetStrip: strings.Count(prefix, ".") + 1,
 			TTL:         uint32(ep.RecordTTL),
@@ -460,13 +467,23 @@ func (p coreDNSProvider) updateTXTRecords(dnsName string, group []*endpoint.Endp
 		if ep.RecordType != endpoint.RecordTypeTXT {
 			continue
 		}
+		// Skip CNAME services: storing a TXT record in the same etcd entry
+		// as a CNAME host prevents CoreDNS from resolving the CNAME.
+		for index < len(services) && services[index].Host != "" && net.ParseIP(services[index].Host) == nil {
+			index++
+		}
 		if index >= len(services) {
 			prefix := ep.Labels[randomPrefixLabel]
 			if prefix == "" {
 				prefix = fmt.Sprintf("%08x", rand.Int31())
 			}
+			key := p.etcdKeyFor(prefix + "." + dnsName)
+			if keyInUse(key, services) {
+				prefix = fmt.Sprintf("%08x", rand.Int31())
+				key = p.etcdKeyFor(prefix + "." + dnsName)
+			}
 			services = append(services, &Service{
-				Key:         p.etcdKeyFor(prefix + "." + dnsName),
+				Key:         key,
 				TargetStrip: strings.Count(prefix, ".") + 1,
 				TTL:         uint32(ep.RecordTTL),
 			})
@@ -478,7 +495,24 @@ func (p coreDNSProvider) updateTXTRecords(dnsName string, group []*endpoint.Endp
 	for i := index; index > 0 && i < len(services); i++ {
 		services[i].Text = ""
 	}
+	// Ensure CNAME services never have Text set, even if it was
+	// carried over from a pre-fix etcd record via originalText.
+	for i := range services {
+		if services[i].Host != "" && net.ParseIP(services[i].Host) == nil {
+			services[i].Text = ""
+		}
+	}
 	return services
+}
+
+// keyInUse checks whether any service in the slice already uses the given etcd key.
+func keyInUse(key string, services []*Service) bool {
+	for _, svc := range services {
+		if svc.Key == key {
+			return true
+		}
+	}
+	return false
 }
 
 func (p coreDNSProvider) deleteEndpoints(ctx context.Context, endpoints []*endpoint.Endpoint) error {

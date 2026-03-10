@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
@@ -1298,6 +1299,109 @@ func TestCoreDNSProvider_updateTXTRecords_ClearsExtraText(t *testing.T) {
 
 	assert.Equal(t, "txt-value", services[0].Text)
 	assert.Empty(t, services[1].Text)
+}
+
+func TestCoreDNSApplyChanges_CNAMEWithTXT(t *testing.T) {
+	client := fakeETCDClient{
+		map[string]Service{},
+	}
+	coredns := coreDNSProvider{
+		client:        client,
+		coreDNSPrefix: defaultCoreDNSPrefix,
+	}
+
+	// Create a CNAME record with a TXT ownership record for the same name.
+	// The TXT must be stored in a separate etcd entry, not merged into the
+	// CNAME service, because CoreDNS cannot resolve CNAME records that have
+	// a coexisting text field (CNAME exclusion rule).
+	changes := &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			endpoint.NewEndpoint("cname.local", endpoint.RecordTypeCNAME, "target.local"),
+			endpoint.NewEndpoint("cname.local", endpoint.RecordTypeTXT, "heritage=external-dns"),
+		},
+	}
+	err := coredns.ApplyChanges(context.Background(), changes)
+	require.NoError(t, err)
+
+	expectedServices := map[string][]*Service{
+		"/skydns/local/cname": {
+			{Host: "target.local"},
+			{Text: "heritage=external-dns"},
+		},
+	}
+	validateServices(client.services, expectedServices, t, 1)
+
+	// Verify no service has both Host (CNAME) and Text set
+	for key, svc := range client.services {
+		if svc.Host != "" && net.ParseIP(svc.Host) == nil {
+			assert.Empty(t, svc.Text, "CNAME service at %s must not have Text set", key)
+		}
+	}
+}
+
+func TestCoreDNSApplyChanges_AWithTXTStillMerged(t *testing.T) {
+	client := fakeETCDClient{
+		map[string]Service{},
+	}
+	coredns := coreDNSProvider{
+		client:        client,
+		coreDNSPrefix: defaultCoreDNSPrefix,
+	}
+
+	// A records should still have TXT merged into the same service (no change).
+	changes := &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			endpoint.NewEndpoint("a-record.local", endpoint.RecordTypeA, "1.2.3.4"),
+			endpoint.NewEndpoint("a-record.local", endpoint.RecordTypeTXT, "heritage=external-dns"),
+		},
+	}
+	err := coredns.ApplyChanges(context.Background(), changes)
+	require.NoError(t, err)
+
+	expectedServices := map[string][]*Service{
+		"/skydns/local/a-record": {{Host: "1.2.3.4", Text: "heritage=external-dns"}},
+	}
+	validateServices(client.services, expectedServices, t, 1)
+}
+
+func TestCoreDNSProvider_updateTXTRecords_SkipsCNAMEServices(t *testing.T) {
+	provider := coreDNSProvider{coreDNSPrefix: "/prefix/"}
+	dnsName := "foo.example.com"
+
+	group := []*endpoint.Endpoint{
+		{
+			RecordType: endpoint.RecordTypeTXT,
+			Targets:    endpoint.Targets{"txt-value"},
+			Labels:     map[string]string{randomPrefixLabel: "pfx"},
+			RecordTTL:  60,
+		},
+	}
+
+	// Service with a CNAME host should be skipped; TXT goes to a new service.
+	services := []*Service{
+		{Key: "/prefix/com/example/foo/abc", Host: "target.example.com", TargetStrip: 1},
+	}
+
+	services = provider.updateTXTRecords(dnsName, group, services)
+	assert.Len(t, services, 2)
+	assert.Empty(t, services[0].Text, "CNAME service must not have Text set")
+	assert.Equal(t, "txt-value", services[1].Text)
+}
+
+func TestCoreDNSProvider_updateTXTRecords_ClearsCNAMEText(t *testing.T) {
+	provider := coreDNSProvider{coreDNSPrefix: "/prefix/"}
+	dnsName := "foo.example.com"
+
+	// Simulate a pre-fix service that has both CNAME host and text.
+	// updateTXTRecords should clear the text from the CNAME service
+	// even when there are no TXT endpoints to process.
+	services := []*Service{
+		{Key: "/prefix/com/example/foo/abc", Host: "target.example.com", Text: "stale-text", TargetStrip: 1},
+	}
+
+	services = provider.updateTXTRecords(dnsName, []*endpoint.Endpoint{}, services)
+	assert.Len(t, services, 1)
+	assert.Empty(t, services[0].Text, "CNAME service text should be cleared")
 }
 
 func TestApplyChangesAWithGroupServiceTranslation(t *testing.T) {
